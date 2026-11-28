@@ -1200,7 +1200,13 @@
             "name": "Wide"
           },
           {
+            "name": "Medium"
+          },
+          {
             "name": "Narrow"
+          },
+          {
+            "name": "UltraNarrow"
           }
         ]
       }

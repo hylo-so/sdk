@@ -29,8 +29,14 @@ impl From<hylo_idl::exchange::types::RebalanceScheme> for RebalanceScheme {
   fn from(idl: hylo_idl::exchange::types::RebalanceScheme) -> RebalanceScheme {
     match idl {
       hylo_idl::exchange::types::RebalanceScheme::Wide => RebalanceScheme::Wide,
+      hylo_idl::exchange::types::RebalanceScheme::Medium => {
+        RebalanceScheme::Medium
+      }
       hylo_idl::exchange::types::RebalanceScheme::Narrow => {
         RebalanceScheme::Narrow
+      }
+      hylo_idl::exchange::types::RebalanceScheme::UltraNarrow => {
+        RebalanceScheme::UltraNarrow
       }
     }
   }
@@ -239,8 +245,14 @@ impl From<RebalanceScheme> for hylo_idl::exchange::types::RebalanceScheme {
   fn from(val: RebalanceScheme) -> Self {
     match val {
       RebalanceScheme::Wide => hylo_idl::exchange::types::RebalanceScheme::Wide,
+      RebalanceScheme::Medium => {
+        hylo_idl::exchange::types::RebalanceScheme::Medium
+      }
       RebalanceScheme::Narrow => {
         hylo_idl::exchange::types::RebalanceScheme::Narrow
+      }
+      RebalanceScheme::UltraNarrow => {
+        hylo_idl::exchange::types::RebalanceScheme::UltraNarrow
       }
     }
   }
