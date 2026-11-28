@@ -273,7 +273,9 @@ mod tests {
       state in protocol_state(()),
       scheme in prop_oneof![
         Just(RebalanceScheme::Wide),
+        Just(RebalanceScheme::Medium),
         Just(RebalanceScheme::Narrow),
+        Just(RebalanceScheme::UltraNarrow),
       ],
     ) {
       let neutral_end = scheme.neutral_end();

@@ -1,5 +1,5 @@
 use std::fmt::{Display, Formatter};
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 
 use anchor_lang::prelude::{
   borsh, AnchorDeserialize, AnchorSerialize, InitSpace,
@@ -58,7 +58,9 @@ impl Display for RebalanceMode {
 pub enum RebalanceScheme {
   #[default]
   Wide,
+  Medium,
   Narrow,
+  UltraNarrow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,22 +115,42 @@ impl RebalanceMode {
 }
 
 impl RebalanceScheme {
+  pub const ALL: [RebalanceScheme; 4] = [
+    RebalanceScheme::Wide,
+    RebalanceScheme::Medium,
+    RebalanceScheme::Narrow,
+    RebalanceScheme::UltraNarrow,
+  ];
+
+  /// Collateral ratios in the Neutral range.
+  #[must_use]
+  pub const fn neutral_range(self) -> Range<UFix64<N9>> {
+    match self {
+      RebalanceScheme::Wide => {
+        UFix64::constant(1_350_000_000)..UFix64::constant(1_650_000_000)
+      }
+      RebalanceScheme::Medium => {
+        UFix64::constant(1_400_000_000)..UFix64::constant(1_600_000_000)
+      }
+      RebalanceScheme::Narrow => {
+        UFix64::constant(1_450_000_000)..UFix64::constant(1_550_000_000)
+      }
+      RebalanceScheme::UltraNarrow => {
+        UFix64::constant(1_490_000_000)..UFix64::constant(1_510_000_000)
+      }
+    }
+  }
+
   /// Lowest collateral ratio in the Neutral range.
   #[must_use]
   pub const fn neutral_start(self) -> UFix64<N9> {
-    match self {
-      RebalanceScheme::Wide => UFix64::constant(1_350_000_000),
-      RebalanceScheme::Narrow => UFix64::constant(1_450_000_000),
-    }
+    self.neutral_range().start
   }
 
   /// Collateral ratio at which the Neutral range ends, exclusive.
   #[must_use]
   pub const fn neutral_end(self) -> UFix64<N9> {
-    match self {
-      RebalanceScheme::Wide => UFix64::constant(1_650_000_000),
-      RebalanceScheme::Narrow => UFix64::constant(1_550_000_000),
-    }
+    self.neutral_range().end
   }
 
   #[must_use]
@@ -186,9 +208,6 @@ mod tests {
   use super::*;
   use crate::collateral_ratio::CR;
 
-  const SCHEMES: [RebalanceScheme; 2] =
-    [RebalanceScheme::Wide, RebalanceScheme::Narrow];
-
   #[test]
   fn mode_ordering() {
     assert!(Depeg < SellZone2);
@@ -200,7 +219,7 @@ mod tests {
 
   #[test]
   fn ranges_are_contiguous() {
-    SCHEMES.iter().for_each(|scheme| {
+    RebalanceScheme::ALL.iter().for_each(|scheme| {
       RebalanceMode::ALL
         .iter()
         .zip(RebalanceMode::ALL.iter().skip(1))
@@ -221,7 +240,7 @@ mod tests {
 
   #[test]
   fn mode_start_inclusive() {
-    SCHEMES.iter().for_each(|scheme| {
+    RebalanceScheme::ALL.iter().for_each(|scheme| {
       RebalanceMode::ALL.iter().for_each(|mode| {
         assert_eq!(
           scheme
@@ -236,7 +255,7 @@ mod tests {
 
   #[test]
   fn mode_extremes() {
-    SCHEMES.iter().for_each(|scheme| {
+    RebalanceScheme::ALL.iter().for_each(|scheme| {
       assert_eq!(scheme.mode_at(CR::Finite(UFix64::zero())), Depeg);
       assert_eq!(scheme.mode_at(CR::Infinite), BuyZone2);
     });
@@ -250,6 +269,26 @@ mod tests {
     assert_eq!(narrow.mode_at(cr(1_450_000_000)), Neutral);
     assert_eq!(narrow.mode_at(cr(1_549_999_999)), Neutral);
     assert_eq!(narrow.mode_at(cr(1_550_000_000)), BuyZone1);
+  }
+
+  #[test]
+  fn medium_moves_neutral_edges() {
+    let medium = RebalanceScheme::Medium;
+    let cr = |bits| CR::Finite(UFix64::constant(bits));
+    assert_eq!(medium.mode_at(cr(1_399_999_999)), SellZone1);
+    assert_eq!(medium.mode_at(cr(1_400_000_000)), Neutral);
+    assert_eq!(medium.mode_at(cr(1_599_999_999)), Neutral);
+    assert_eq!(medium.mode_at(cr(1_600_000_000)), BuyZone1);
+  }
+
+  #[test]
+  fn ultra_narrow_moves_neutral_edges() {
+    let ultra_narrow = RebalanceScheme::UltraNarrow;
+    let cr = |bits| CR::Finite(UFix64::constant(bits));
+    assert_eq!(ultra_narrow.mode_at(cr(1_489_999_999)), SellZone1);
+    assert_eq!(ultra_narrow.mode_at(cr(1_490_000_000)), Neutral);
+    assert_eq!(ultra_narrow.mode_at(cr(1_509_999_999)), Neutral);
+    assert_eq!(ultra_narrow.mode_at(cr(1_510_000_000)), BuyZone1);
   }
 
   #[test]
@@ -276,11 +315,9 @@ mod proofs {
   /// `mode_at(cr)` returns a mode whose `active_range` contains `cr`.
   #[kani::proof]
   fn mode_contains_input() {
-    let scheme = if kani::any() {
-      RebalanceScheme::Wide
-    } else {
-      RebalanceScheme::Narrow
-    };
+    let index =
+      kani::any_where(|index: &usize| *index < RebalanceScheme::ALL.len());
+    let scheme = RebalanceScheme::ALL[index];
     let cr: UFix64<N9> = any_ufix64();
     let mode = scheme.mode_at(CR::Finite(cr));
     assert!(scheme.active_range(mode).contains(&cr));
@@ -289,11 +326,9 @@ mod proofs {
   /// Exactly one mode's `active_range` contains any given `cr` (partition).
   #[kani::proof]
   fn mode_zones_disjoint() {
-    let scheme = if kani::any() {
-      RebalanceScheme::Wide
-    } else {
-      RebalanceScheme::Narrow
-    };
+    let index =
+      kani::any_where(|index: &usize| *index < RebalanceScheme::ALL.len());
+    let scheme = RebalanceScheme::ALL[index];
     let cr: UFix64<N9> = any_ufix64();
     let count = RebalanceMode::ALL
       .iter()
