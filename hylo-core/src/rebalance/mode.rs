@@ -9,6 +9,8 @@ use fix::prelude::*;
 use crate::collateral_ratio::{CollateralRatio, CR};
 use crate::error::CoreError;
 use crate::error::CoreError::RangeUnexpectedBound;
+#[cfg(feature = "offchain")]
+use crate::rebalance::math::midpoint;
 
 #[derive(
   Debug,
@@ -198,6 +200,16 @@ impl RebalanceScheme {
       .find(|mode| self.active_range(*mode).contains(&cr))
       .unwrap_or(RebalanceMode::BuyZone2),
     }
+  }
+
+  /// Midpoint of the collateral ratio range for `mode`.
+  ///
+  /// # Errors
+  /// * Range for `mode` has no upper bound
+  #[cfg(feature = "offchain")]
+  pub fn mid_cr(self, mode: RebalanceMode) -> Result<UFix64<N9>, CoreError> {
+    let range = self.active_range(mode);
+    midpoint(range.start()?, range.end()?).ok_or(RangeUnexpectedBound)
   }
 }
 
