@@ -406,7 +406,7 @@ mod tests {
     fn lst_to_levercoin_roundtrip(
       state in protocol_state(()),
       lst_sol_price in lst_sol_price(),
-      lst_amount in lst_amount(),
+      lst_amount in lst_amount_small(),
     ) {
       let usd_sol_price = PriceRange::one(state.usd_sol_price);
       let conversion = Conversion::new(usd_sol_price, lst_sol_price);
