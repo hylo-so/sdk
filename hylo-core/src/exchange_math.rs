@@ -123,7 +123,7 @@ pub fn max_swappable_to_levercoin(
   stablecoin_supply: UFix64<N6>,
 ) -> Result<UFix64<N6>, CoreError> {
   total_value_locked
-    .mul_div_ceil(UFix64::one(), max_collateral_ratio)
+    .div_ceil(max_collateral_ratio)
     .and_then(UFix64::checked_convert_ceil::<N6>)
     .and_then(|min_supply| stablecoin_supply.checked_sub(&min_supply))
     .ok_or(MaxSwappable)
