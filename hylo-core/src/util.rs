@@ -235,6 +235,12 @@ pub mod proptest {
       .boxed()
   }
 
+  /// Small LST amount: dust to 100 tokens.
+  /// Upper bound keeps levercoin output within `u64` at the lowest NAV.
+  pub fn lst_amount_small() -> BoxedStrategy<UFix64<N9>> {
+    (1_000u64..100_000_000_000u64).prop_map(UFix64::new).boxed()
+  }
+
   /// Extreme LST amount from 1 unit to half of max.
   pub fn lst_amount_extreme() -> BoxedStrategy<UFix64<N9>> {
     (1u64..u64::MAX / 2).prop_map(UFix64::new).boxed()
