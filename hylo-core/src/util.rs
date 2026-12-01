@@ -63,19 +63,7 @@ pub fn denormalize_mint_exp(
   mint: &Mint,
   amount: UFix64<N9>,
 ) -> Result<u64, CoreError> {
-  match mint.decimals {
-    2 => amount.checked_convert::<N2>().map(|o| o.bits),
-    3 => amount.checked_convert::<N3>().map(|o| o.bits),
-    4 => amount.checked_convert::<N4>().map(|o| o.bits),
-    5 => amount.checked_convert::<N5>().map(|o| o.bits),
-    6 => amount.checked_convert::<N6>().map(|o| o.bits),
-    7 => amount.checked_convert::<N7>().map(|o| o.bits),
-    8 => amount.checked_convert::<N8>().map(|o| o.bits),
-    9 => Some(amount.bits),
-    10 => amount.checked_convert::<N10>().map(|o| o.bits),
-    _ => None,
-  }
-  .ok_or(ExoAmountNormalization)
+  denormalize_mint_amount(mint, amount).map(|u| u.bits)
 }
 
 /// Converts typed `UFix64<N9>` to the mint's native decimals.
