@@ -68,10 +68,10 @@ fn xsol_to_jitosol() -> Result<()> {
 }
 
 #[test]
-fn hyusd_to_xsol() -> Result<()> {
+fn xsol_to_hyusd() -> Result<()> {
   let state = load_state()?;
   let amount_in = UFix64::<N6>::new(1_000_000);
-  let op = state.output::<HYUSD, XSOL>(amount_in)?;
+  let op = state.output::<XSOL, HYUSD>(amount_in)?;
   assert!(op.out_amount > UFix64::<N6>::new(0));
   Ok(())
 }
