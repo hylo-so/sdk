@@ -19,7 +19,7 @@ use hylo_core::lst::sol_price::LstSolPrice;
 use hylo_core::solana_clock::SolanaClock;
 use hylo_core::virtual_stablecoin::{validate_burn, VirtualStablecoin};
 use hylo_idl::tokens::{
-  Exo, TokenMint, CBBTC, HYLOSOL, HYPE, HYUSD, JITOSOL, SHYUSD, USDC,
+  Exo, TokenMint, CBBTC, HYLOSOL, HYPE, HYUSD, JITOSOL, ONYC, SHYUSD, USDC, ZEC,
 };
 use hylo_quotes::prelude::{
   FeeBase, ProtocolState, RedemptionLane, RedemptionRate, TokenOperation,
@@ -124,6 +124,15 @@ fn raw_mainnet_snapshot_has_a_rate() -> Result<()> {
   let rate = RedemptionRate::new(&load_state()?, REFERENCE)?;
   assert_eq!(rate.reference_hyusd, REFERENCE);
   assert!(rate.best.usd_out > UFix64::zero());
+  Ok(())
+}
+
+#[test]
+fn every_active_exo_mint_has_a_lane() -> Result<()> {
+  let rate = RedemptionRate::new(&load_state()?, REFERENCE)?;
+  assert!([CBBTC::MINT, HYPE::MINT, ONYC::MINT, ZEC::MINT]
+    .into_iter()
+    .all(|mint| has_lane(&rate, mint)));
   Ok(())
 }
 
