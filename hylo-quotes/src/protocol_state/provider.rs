@@ -5,12 +5,14 @@
 use std::iter::once;
 use std::sync::Arc;
 
+use anchor_client::solana_sdk::account::Account;
 use anchor_lang::prelude::{Clock, Pubkey};
 use anchor_lang::solana_program::sysvar;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use hylo_core::error::CoreError;
 use hylo_core::exchange_context::LstExchangeContext;
+use hylo_core::idl::router::types::ExoEntry;
 use hylo_core::pyth::PythOracle;
 use hylo_core::solana_clock::SolanaClock;
 use hylo_idl::tokens::{Exo, TokenMint, CBBTC, HYPE, ONYC, PST, WETH, ZEC};
@@ -18,8 +20,10 @@ use hylo_idl::{pda, with_exo_pairs};
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 
 use crate::protocol_state::accounts::{decode, decode_clock};
+use crate::protocol_state::exo_pair::exo_pair_oracle;
+use crate::protocol_state::exo_registry::EXO_ENTRY_PUBKEYS_LEN;
 use crate::protocol_state::{
-  build_lst_exchange_context, exo_pubkeys_from_entries, read_exo_entries,
+  build_lst_exchange_context, exo_entry_pubkeys, read_exo_entries,
   ExoPairAccounts, ExoPairPubkeys, ExoPairState, ProtocolAccounts,
   ProtocolState,
 };
@@ -101,6 +105,73 @@ impl RpcStateProvider {
     let clock = clock.as_ref().context("Missing clock account")?;
     raw.pair_state(&E::EXO_ENTRY, decode_clock(clock)?)
   }
+
+  /// Fetches protocol accounts and every registered exo pair's accounts.
+  ///
+  /// # Errors
+  /// * RPC request, missing account, or deserialization failure
+  pub async fn fetch_accounts(&self) -> Result<ProtocolAccounts> {
+    let registry_account = self
+      .rpc_client
+      .get_account(&pda::EXO_REGISTRY)
+      .await
+      .context("Failed to fetch exo registry from RPC")?;
+    let entries = read_exo_entries(&registry_account.data)?;
+    let keys = ProtocolAccounts::PUBKEYS
+      .into_iter()
+      .chain(entries.iter().flat_map(exo_entry_pubkeys))
+      .collect::<Vec<_>>();
+    let account_data = self
+      .rpc_client
+      .get_multiple_accounts(&keys)
+      .await
+      .context("Failed to fetch accounts from RPC")?;
+    let (base, exo_data) = account_data
+      .split_at_checked(ProtocolAccounts::PUBKEYS.len())
+      .context("Missing protocol accounts")?;
+    let vaults_and_oracles = self
+      .fetch_exo_vaults_and_oracles(&entries, exo_data)
+      .await?;
+    let exo_accounts = exo_data
+      .chunks(EXO_ENTRY_PUBKEYS_LEN)
+      .zip(vaults_and_oracles.chunks(2))
+      .map(|accounts| match accounts {
+        ([exo_pair, levercoin_mint, collateral_mint], [vault, oracle]) => {
+          Ok([exo_pair, vault, levercoin_mint, collateral_mint, oracle])
+        }
+        _ => Err(anyhow!("Missing exo account")),
+      })
+      .collect::<Result<Vec<_>>>()?;
+    let fetched = base
+      .iter()
+      .chain(exo_accounts.into_iter().flatten())
+      .cloned()
+      .collect::<Vec<_>>();
+    ProtocolAccounts::from_fetched(&fetched)
+  }
+
+  async fn fetch_exo_vaults_and_oracles(
+    &self,
+    entries: &[ExoEntry],
+    exo_data: &[Option<Account>],
+  ) -> Result<Vec<Option<Account>>> {
+    let keys = entries
+      .iter()
+      .zip(exo_data.chunks(EXO_ENTRY_PUBKEYS_LEN))
+      .map(|(entry, accounts)| match accounts {
+        [Some(exo_pair), _, Some(collateral_mint)] => Ok([
+          pda::exo_vault(entry.collateral_mint, collateral_mint.owner),
+          exo_pair_oracle(exo_pair)?,
+        ]),
+        _ => Err(anyhow!("Missing exo pair or collateral mint")),
+      })
+      .collect::<Result<Vec<_>>>()?;
+    self
+      .rpc_client
+      .get_multiple_accounts(&keys.concat())
+      .await
+      .context("Failed to fetch exo vaults and oracles from RPC")
+  }
 }
 
 macro_rules! exo_pair_dispatch {
@@ -129,23 +200,7 @@ with_exo_pairs!(exo_pair_dispatch);
 #[async_trait]
 impl StateProvider<Clock> for RpcStateProvider {
   async fn fetch_state(&self) -> Result<ProtocolState<Clock>> {
-    let registry_account = self
-      .rpc_client
-      .get_account(&pda::EXO_REGISTRY)
-      .await
-      .context("Failed to fetch exo registry from RPC")?;
-    let entries = read_exo_entries(&registry_account.data)?;
-    let exo_keys = exo_pubkeys_from_entries(&entries)?;
-    let keys = ProtocolAccounts::PUBKEYS
-      .into_iter()
-      .chain(exo_keys)
-      .collect::<Vec<_>>();
-    let account_data = self
-      .rpc_client
-      .get_multiple_accounts(&keys)
-      .await
-      .context("Failed to fetch accounts from RPC")?;
-    let accounts = ProtocolAccounts::from_fetched(&account_data)?;
+    let accounts = self.fetch_accounts().await?;
     ProtocolState::try_from(&accounts)
   }
 }
