@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use anchor_client::solana_sdk::account::Account;
 use anchor_lang::prelude::{Clock, Pubkey};
+use anchor_lang::solana_program::sysvar;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use hylo_core::error::CoreError;
 use hylo_core::exchange_context::LstExchangeContext;
+use hylo_core::idl::router::types::ExoEntry;
 use hylo_core::pyth::PythOracle;
 use hylo_core::solana_clock::SolanaClock;
 use hylo_idl::tokens::{Exo, TokenMint, CBBTC, HYPE, ONYC, PST, WETH, ZEC};
@@ -22,7 +24,8 @@ use crate::protocol_state::exo_pair::exo_pair_oracle;
 use crate::protocol_state::exo_registry::EXO_ENTRY_PUBKEYS_LEN;
 use crate::protocol_state::{
   build_lst_exchange_context, exo_entry_pubkeys, read_exo_entries,
-  ExoPairAccounts, ExoPairState, ProtocolAccounts, ProtocolState,
+  ExoPairAccounts, ExoPairPubkeys, ExoPairState, ProtocolAccounts,
+  ProtocolState,
 };
 
 /// Trait for fetching protocol state from a data source
@@ -86,7 +89,11 @@ impl RpcStateProvider {
   pub async fn fetch_exo_pair<E: Exo + PythOracle>(
     &self,
   ) -> Result<ExoPairState<Clock>> {
-    let pubkeys = ProtocolAccounts::exo_pubkeys::<E>();
+    let pubkeys: Vec<Pubkey> = ExoPairPubkeys::derive::<E>()
+      .account_keys()
+      .into_iter()
+      .chain(once(sysvar::clock::ID))
+      .collect();
     let data = self
       .rpc_client
       .get_multiple_accounts(&pubkeys)
@@ -122,36 +129,48 @@ impl RpcStateProvider {
     let (base, exo_data) = account_data
       .split_at_checked(ProtocolAccounts::PUBKEYS.len())
       .context("Missing protocol accounts")?;
-    let oracles = self.fetch_exo_oracles(exo_data).await?;
+    let vaults_and_oracles = self
+      .fetch_exo_vaults_and_oracles(&entries, exo_data)
+      .await?;
     let exo_accounts = exo_data
       .chunks(EXO_ENTRY_PUBKEYS_LEN)
-      .zip(oracles)
-      .flat_map(|(entry_accounts, oracle)| {
-        entry_accounts.iter().cloned().chain(once(oracle))
-      });
-    let fetched = base.iter().cloned().chain(exo_accounts).collect::<Vec<_>>();
+      .zip(vaults_and_oracles.chunks(2))
+      .map(|accounts| match accounts {
+        ([exo_pair, levercoin_mint, collateral_mint], [vault, oracle]) => {
+          Ok([exo_pair, vault, levercoin_mint, collateral_mint, oracle])
+        }
+        _ => Err(anyhow!("Missing exo account")),
+      })
+      .collect::<Result<Vec<_>>>()?;
+    let fetched = base
+      .iter()
+      .chain(exo_accounts.into_iter().flatten())
+      .cloned()
+      .collect::<Vec<_>>();
     ProtocolAccounts::from_fetched(&fetched)
   }
 
-  async fn fetch_exo_oracles(
+  async fn fetch_exo_vaults_and_oracles(
     &self,
+    entries: &[ExoEntry],
     exo_data: &[Option<Account>],
   ) -> Result<Vec<Option<Account>>> {
-    let oracle_keys = exo_data
-      .chunks(EXO_ENTRY_PUBKEYS_LEN)
-      .map(|entry_accounts| {
-        entry_accounts
-          .first()
-          .and_then(Option::as_ref)
-          .context("Missing exo pair")
-          .and_then(exo_pair_oracle)
+    let keys = entries
+      .iter()
+      .zip(exo_data.chunks(EXO_ENTRY_PUBKEYS_LEN))
+      .map(|(entry, accounts)| match accounts {
+        [Some(exo_pair), _, Some(collateral_mint)] => Ok([
+          pda::exo_vault(entry.collateral_mint, collateral_mint.owner),
+          exo_pair_oracle(exo_pair)?,
+        ]),
+        _ => Err(anyhow!("Missing exo pair or collateral mint")),
       })
       .collect::<Result<Vec<_>>>()?;
     self
       .rpc_client
-      .get_multiple_accounts(&oracle_keys)
+      .get_multiple_accounts(&keys.concat())
       .await
-      .context("Failed to fetch exo oracles from RPC")
+      .context("Failed to fetch exo vaults and oracles from RPC")
   }
 }
 

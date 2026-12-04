@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::iter::once;
 
 use anchor_lang::prelude::Pubkey;
-use anchor_spl::token::{Mint, TokenAccount};
+use anchor_spl::token::TokenAccount;
+use anchor_spl::token_interface::Mint;
 use anyhow::{Context, Result};
 use fix::prelude::UFix64;
 use hylo_core::error::CoreError;
@@ -65,7 +66,8 @@ const ENSHRINED_ACCOUNTS: [Pubkey; 16] = [
   pda::usdc_vault(USDC::MINT),
 ];
 
-/// Loads the pair state of `route` once its oracle account is in the map.
+/// Loads the pair state of `route` once its oracle account is in the map
+/// and its token program is known.
 fn load_exo_pair_state(
   route: &ExoRoute,
   account_map: &AccountMap,
@@ -74,16 +76,18 @@ fn load_exo_pair_state(
   route
     .oracle
     .and_then(|key| account_map.get(&key))
-    .map(|oracle| {
+    .zip(route.token_program)
+    .map(|(oracle, token_program)| {
       let ExoEntry {
         collateral_mint,
         levercoin_mint,
         ..
       } = route.entry;
+      let vault = pda::exo_vault(collateral_mint, token_program);
       ExoPairState::from_accounts(
         &route.entry,
         keyed_account(account_map, &pda::exo_pair(collateral_mint))?,
-        keyed_account(account_map, &pda::exo_vault(collateral_mint))?,
+        keyed_account(account_map, &vault)?,
         keyed_account(account_map, &levercoin_mint)?,
         keyed_account(account_map, &collateral_mint)?,
         oracle,
@@ -228,34 +232,55 @@ impl HyloJupiter {
     let entry = &route.entry;
     let collateral = entry.collateral_mint;
     let oracle = route.oracle.context("exo pair oracle not set")?;
+    let token_program = route
+      .token_program
+      .context("exo collateral token program not set")?;
     let roles = (
       exo_entry_role(entry, source)?,
       exo_entry_role(entry, destination)?,
     );
     let metas = match roles {
-      (Collateral, Stablecoin) => {
-        account_metas::mint_stablecoin_exo(user, collateral, oracle)
-      }
-      (Stablecoin, Collateral) => {
-        account_metas::redeem_stablecoin_exo(user, collateral, oracle)
-      }
-      (Collateral, Levercoin) => {
-        account_metas::mint_levercoin_exo(user, collateral, oracle)
-      }
-      (Levercoin, Collateral) => {
-        account_metas::redeem_levercoin_exo(user, collateral, oracle)
-      }
-      (Stablecoin, Levercoin) => {
-        account_metas::convert_stable_to_lever_exo(user, collateral, oracle)
-      }
-      (Levercoin, Stablecoin) => {
-        account_metas::convert_lever_to_stable_exo(user, collateral, oracle)
-      }
+      (Collateral, Stablecoin) => account_metas::mint_stablecoin_exo(
+        user,
+        collateral,
+        oracle,
+        token_program,
+      ),
+      (Stablecoin, Collateral) => account_metas::redeem_stablecoin_exo(
+        user,
+        collateral,
+        oracle,
+        token_program,
+      ),
+      (Collateral, Levercoin) => account_metas::mint_levercoin_exo(
+        user,
+        collateral,
+        oracle,
+        token_program,
+      ),
+      (Levercoin, Collateral) => account_metas::redeem_levercoin_exo(
+        user,
+        collateral,
+        oracle,
+        token_program,
+      ),
+      (Stablecoin, Levercoin) => account_metas::convert_stable_to_lever_exo(
+        user,
+        collateral,
+        oracle,
+        token_program,
+      ),
+      (Levercoin, Stablecoin) => account_metas::convert_lever_to_stable_exo(
+        user,
+        collateral,
+        oracle,
+        token_program,
+      ),
       (Collateral, Usdc) => {
-        account_metas::swap_exo_to_usdc(user, collateral, oracle)
+        account_metas::swap_exo_to_usdc(user, collateral, oracle, token_program)
       }
       (Usdc, Collateral) => {
-        account_metas::swap_usdc_to_exo(user, collateral, oracle)
+        account_metas::swap_usdc_to_exo(user, collateral, oracle, token_program)
       }
       _ => Err(CoreError::UnroutablePair)?,
     };
@@ -276,6 +301,7 @@ impl Amm for HyloJupiter {
       .map(|entry| ExoRoute {
         entry,
         oracle: None,
+        token_program: None,
       })
       .collect();
     Ok(HyloJupiter {
@@ -324,7 +350,8 @@ impl Amm for HyloJupiter {
       .into_iter()
       .map(|entry| {
         let exo_pair = account_map.get(&pda::exo_pair(entry.collateral_mint));
-        ExoRoute::new(entry, exo_pair)
+        let collateral_mint = account_map.get(&entry.collateral_mint);
+        ExoRoute::new(entry, exo_pair, collateral_mint)
       })
       .collect::<Result<Vec<_>>>()?;
     self.state = Some(self.build_state(account_map)?);
