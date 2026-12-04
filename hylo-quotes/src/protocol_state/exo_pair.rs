@@ -5,27 +5,33 @@ use anchor_lang::prelude::Pubkey;
 use anchor_spl::token::{Mint, TokenAccount};
 use anyhow::{anyhow, ensure, Context, Result};
 use fix::prelude::*;
-use hylo_core::exchange_context::ExoExchangeContext;
-use hylo_core::fees::controller::LevercoinFees;
+use hylo_core::error::CoreError;
+use hylo_core::exchange_context::{ExchangeContext, ExoExchangeContext};
+use hylo_core::fees::controller::{FeeExtract, LevercoinFees};
 use hylo_core::idl::exchange::accounts::ExoPair;
 use hylo_core::idl::router::types::ExoEntry;
 use hylo_core::pyth::OracleConfig;
 use hylo_core::rebalance::pool_drawdown::PoolDrawdown;
 use hylo_core::solana_clock::SolanaClock;
-use hylo_core::util::normalize_mint_exp;
-use hylo_core::virtual_stablecoin::VirtualStablecoin;
+use hylo_core::util::{denormalize_mint_amount, normalize_mint_exp};
+use hylo_core::virtual_stablecoin::{validate_burn, VirtualStablecoin};
 use hylo_idl::pda;
 use pyth_solana_receiver_sdk::price_update::PriceUpdateV2;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol_state::accounts::decode;
-use crate::protocol_state::exo_registry::exo_pyth_feed_by_mint;
 use crate::protocol_state::state::in_stablecoin_oracle_window;
+use crate::token_operation::{atom_rate, gate, RedeemOperationOutput};
 
-/// Accounts fetched per registry entry, the [`ExoPairAccounts`] field count.
+/// Field count of [`ExoPairAccounts`].
 pub const EXO_PAIR_ACCOUNTS: usize = 5;
 
-/// Raw accounts for one registry entry, in fetch order.
+/// Reads the oracle pubkey from an exo pair account.
+pub(crate) fn exo_pair_oracle(exo_pair: &Account) -> Result<Pubkey> {
+  decode::<ExoPair>(exo_pair, "Exo pair").map(|pair| pair.oracle)
+}
+
+/// Raw accounts for one exo pair.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExoPairAccounts {
   pub exo_pair: Account,
@@ -39,6 +45,7 @@ pub struct ExoPairAccounts {
 #[derive(Clone)]
 pub struct ExoPairState<C: SolanaClock> {
   pub collateral_mint: Pubkey,
+  pub collateral_mint_info: Mint,
   pub context: ExoExchangeContext<C>,
   pub paused: bool,
   pub pool_drawdown: PoolDrawdown,
@@ -48,19 +55,15 @@ pub struct ExoPairState<C: SolanaClock> {
   pub oracle_interval_secs: u64,
 }
 
-/// Checks that the pair's oracle matches the feed the SDK fetches for its
-/// collateral.
-fn validate_exo_pair_oracle(exo_pair: &ExoPair) -> Result<()> {
-  let feed = exo_pyth_feed_by_mint(exo_pair.collateral_mint)?;
+/// Checks that the fetched oracle carries the feed id the pair expects.
+fn validate_exo_pair_oracle(
+  exo_pair: &ExoPair,
+  oracle: &PriceUpdateV2,
+) -> Result<()> {
   ensure!(
-    exo_pair.oracle == feed.address,
-    "Exo pair oracle {} does not match SDK feed {}",
+    exo_pair.oracle_feed_id == oracle.price_message.feed_id,
+    "Exo pair oracle {} feed id does not match pair for {}",
     exo_pair.oracle,
-    feed.address,
-  );
-  ensure!(
-    exo_pair.oracle_feed_id == feed.feed_id,
-    "Exo pair feed id does not match SDK feed for {}",
     exo_pair.collateral_mint,
   );
   Ok(())
@@ -110,23 +113,51 @@ impl ExoPairAccounts {
   /// * Account deserialization
   /// * Pair collateral differs from the entry
   /// * Entry levercoin mint is not the pair's levercoin PDA
-  /// * Pair oracle differs from the SDK feed
+  /// * Oracle feed id differs from the pair's
   /// * Vault balance normalization, context load, or fixed-point conversion
   pub fn pair_state<C: SolanaClock>(
     &self,
     entry: &ExoEntry,
     clock: C,
   ) -> Result<ExoPairState<C>> {
-    let exo_pair: ExoPair = decode(&self.exo_pair, "Exo pair")?;
+    ExoPairState::from_accounts(
+      entry,
+      &self.exo_pair,
+      &self.vault,
+      &self.levercoin_mint,
+      &self.collateral_mint,
+      &self.oracle,
+      clock,
+    )
+  }
+}
+
+impl<C: SolanaClock> ExoPairState<C> {
+  /// Decodes the accounts, checks them against the registry entry, and
+  /// loads the pair state under `clock`.
+  ///
+  /// # Errors
+  /// * Account deserialization
+  /// * Pair collateral differs from the entry
+  /// * Entry levercoin mint is not the pair's levercoin PDA
+  /// * Oracle feed id differs from the pair's
+  /// * Vault balance normalization, context load, or fixed-point conversion
+  pub fn from_accounts(
+    entry: &ExoEntry,
+    exo_pair: &Account,
+    vault: &Account,
+    levercoin_mint: &Account,
+    collateral_mint: &Account,
+    oracle: &Account,
+    clock: C,
+  ) -> Result<ExoPairState<C>> {
+    let exo_pair: ExoPair = decode(exo_pair, "Exo pair")?;
     validate_entry(entry, &exo_pair)?;
-    validate_exo_pair_oracle(&exo_pair)?;
-    let vault: TokenAccount = decode(&self.vault, "Exo vault")?;
-    let levercoin_mint: Mint =
-      decode(&self.levercoin_mint, "Exo levercoin mint")?;
-    let collateral_mint: Mint =
-      decode(&self.collateral_mint, "Exo collateral mint")?;
-    let oracle: PriceUpdateV2 =
-      decode(&self.oracle, "Exo collateral/USD Pyth feed")?;
+    let vault: TokenAccount = decode(vault, "Exo vault")?;
+    let levercoin_mint: Mint = decode(levercoin_mint, "Exo levercoin mint")?;
+    let collateral_mint: Mint = decode(collateral_mint, "Exo collateral mint")?;
+    let oracle: PriceUpdateV2 = decode(oracle, "Exo collateral/USD Pyth feed")?;
+    validate_exo_pair_oracle(&exo_pair, &oracle)?;
     let total_collateral = normalize_mint_exp(&collateral_mint, vault.amount)?;
     let oracle_config = OracleConfig::new(
       exo_pair.oracle_interval_secs,
@@ -151,6 +182,7 @@ impl ExoPairAccounts {
     .context("ExoExchangeContext::load")?;
     Ok(ExoPairState {
       collateral_mint: exo_pair.collateral_mint,
+      collateral_mint_info: collateral_mint,
       context,
       paused: exo_pair.paused,
       pool_drawdown: exo_pair.pool_drawdown.into(),
@@ -160,9 +192,61 @@ impl ExoPairAccounts {
       oracle_interval_secs: exo_pair.oracle_interval_secs,
     })
   }
-}
 
-impl<C: SolanaClock> ExoPairState<C> {
+  /// Computes collateral owed before fees within the vault balance.
+  ///
+  /// # Errors
+  /// * NAV, conversion, or insufficient collateral
+  pub(crate) fn redemption_fee_base(
+    &self,
+    in_amount: UFix64<N6>,
+  ) -> Result<UFix64<N9>, CoreError> {
+    let collateral_out = self
+      .context
+      .exo_conversion()
+      .token_to_exo(in_amount, self.context.stablecoin_nav()?)?;
+    gate(
+      collateral_out <= self.context.total_collateral,
+      CoreError::InsufficientLiquidity,
+    )?;
+    Ok(collateral_out)
+  }
+
+  /// Quotes redemption with strict fees without checking pause or freshness.
+  /// Rounds collateral to mint precision before normalizing the output.
+  ///
+  /// # Errors
+  /// * Liquidity, fee, burn floor, precision, or marginal rate failure
+  pub(crate) fn redemption_quote(
+    &self,
+    in_amount: UFix64<N6>,
+  ) -> Result<RedeemOperationOutput, CoreError> {
+    let collateral_out = self.redemption_fee_base(in_amount)?;
+    let FeeExtract {
+      fees_extracted,
+      amount_remaining,
+    } = self.context.stablecoin_redeem_fee(collateral_out)?;
+    validate_burn(
+      self.context.virtual_stablecoin_supply()?,
+      in_amount,
+      self.supply_floor,
+    )?;
+    let collateral_amount =
+      denormalize_mint_amount(&self.collateral_mint_info, amount_remaining)?;
+    let out_amount =
+      normalize_mint_exp(&self.collateral_mint_info, collateral_amount.bits)?;
+    let marginal_rate =
+      atom_rate::<N6, N9>(self.context.stablecoin_redeem_marginal(in_amount)?);
+    Ok(RedeemOperationOutput {
+      in_amount,
+      out_amount,
+      fee_amount: fees_extracted,
+      fee_mint: self.collateral_mint,
+      fee_base: collateral_out,
+      marginal_rate,
+    })
+  }
+
   /// Tests this pair's collateral feed against the stablecoin oracle window.
   #[must_use]
   pub fn collateral_usd_in_stablecoin_oracle_window(&self) -> bool {
